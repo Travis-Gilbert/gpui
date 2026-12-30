@@ -737,11 +737,11 @@ fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
     cx.run_until_idle();
     cx.bench_renderer(root, |_, _, cx| cx.notify());
     window.update(|window, _| {
-        // An interior and its strips share full-quad bounds. Verify coverage on both
-        // revisions without prescribing how many primitives each marker produces.
+        // A whole marker and its strips share the same bounds. The clipped
+        // pieces must tile each marker exactly once on either revision.
         let scene = window.rendered_scene();
-        let mut seen = vec![false; case.count];
-        for quad in &scene.quads {
+        let mut markers = vec![Vec::new(); case.count];
+        for (index, quad) in scene.quads.iter().enumerate() {
             if quad.bounds.size.width.0 != case.side as f32
                 || quad.bounds.size.height.0 != case.side as f32
             {
@@ -751,9 +751,31 @@ fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
             let y = quad.bounds.origin.y.0 as usize;
             assert_eq!((x % pitch, y % pitch), (0, 0));
             assert!(x / pitch < 100);
-            seen[(y / pitch) * 100 + x / pitch] = true;
+            let clip = quad.bounds.intersect(&quad.content_mask.bounds);
+            assert!(!clip.is_empty());
+            markers[(y / pitch) * 100 + x / pitch].push((index, clip));
         }
-        assert!(seen.iter().all(|seen| *seen), "missing markers for {case}");
+        for (i, pieces) in markers.iter().enumerate() {
+            assert!(matches!(pieces.len(), 1 | 5), "{case} marker {i}");
+            let mut area = 0.;
+            for (j, (index, clip)) in pieces.iter().enumerate() {
+                assert!(pieces[..j].iter().all(|(_, other)| !clip.intersects(other)));
+                area += clip.size.width.0 * clip.size.height.0;
+
+                // Check paint order where the right or lower neighbor overlaps.
+                if pitch < case.side {
+                    for next in [i + 1, i + 100].into_iter().filter_map(|n| markers.get(n)) {
+                        for (later, other) in next {
+                            assert!(!clip.intersects(other) || index < later);
+                        }
+                    }
+                }
+            }
+            assert!(
+                (area - (case.side * case.side) as f32).abs() < 0.001,
+                "{case} marker {i}"
+            );
+        }
         scene.report_scene_stats(format_args!("Primitives/markers/{case}"));
     });
     window.update(|window, _| window.remove_window());
