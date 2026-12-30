@@ -657,7 +657,14 @@ impl fmt::Display for MarkerGrid {
 }
 
 fn marker_grids() -> Vec<MarkerGrid> {
-    let mut cases = Vec::new();
+    // A dotted canvas at 2x scale. Even a 3 px circle has a nonempty interior.
+    let mut cases = vec![MarkerGrid {
+        count: 3_000,
+        side: 3,
+        pitch: 40,
+        radius: 1.5,
+        border: 0.,
+    }];
     for (side, count) in [
         (8, 10_000),
         (16, 2_000),

@@ -5324,17 +5324,25 @@ impl Window {
             return;
         }
 
-        // Splitting adds up to four primitives at any size, but the shading it
-        // can save grows with the interior's area. Use square device pixels
-        // for this heuristic so the limit scales with the work on the GPU.
-        const MIN_SPLIT_INTERIOR_AREA: f32 = 1024.;
-        let interior = inner_bounds.size;
-        let is_small = interior.width.0 * interior.height.0 < MIN_SPLIT_INTERIOR_AREA;
+        // Splitting adds up to four primitives. It avoids shading the interior
+        // as a shaped quad, or the entire quad when the strips are plain too.
+        // Estimate that saving in square device pixels.
+        const MIN_SPLIT_AREA: f32 = 1024.;
+        let saved = if plain_border {
+            outer_bounds.size
+        } else {
+            inner_bounds.size
+        };
+        // A transparent gradient can still contribute alpha through dithering.
+        // Leave its interior unpainted just as the split path does.
+        let can_shade_interior = has_background || quad.background.as_solid().is_some();
+
         // The shader selects the border width by half. A border may reach
         // the center but must not cross it. Include all four edges here
         // because Bounds::contains excludes the right and bottom edges.
         let center = outer_bounds.center();
-        if is_small
+        if saved.width.0 * saved.height.0 < MIN_SPLIT_AREA
+            && can_shade_interior
             && inner_bounds.left() <= center.x
             && center.x <= inner_bounds.right()
             && inner_bounds.top() <= center.y
@@ -11899,7 +11907,8 @@ mod tests {
                 ));
                 window.flatten_painted_scene().quads.clone()
             };
-            let (filled, hollow) = (crate::red(), crate::transparent_black());
+            let filled = crate::Background::from(crate::red());
+            let hollow = crate::Background::from(crate::transparent_black());
 
             // Small interiors with room for the center can stay whole.
             for (width, height, radius, border, fill) in [
@@ -11911,7 +11920,7 @@ mod tests {
             ] {
                 let quads = painted(width, height, radius, border, fill);
                 assert_eq!(quads.len(), 1, "scale={scale}, {width}x{height}");
-                assert_eq!(quads[0].background, fill.into());
+                assert_eq!(quads[0].background, fill);
                 assert_eq!(quads[0].border_widths.top, ScaledPixels(border[0]));
             }
 
@@ -11928,10 +11937,19 @@ mod tests {
                 }
             }
 
-            // With a 1 px border and square corners the interiors are
-            // 31 x 31 and 32 x 32. Equality still takes the split path.
-            assert_eq!(painted(33., 33., 0., [1.; 4], filled).len(), 1);
-            assert_eq!(painted(34., 34., 0., [1.; 4], filled).len(), 5);
+            // A transparent gradient must not shade the hole in a border.
+            let gradient = crate::linear_gradient(
+                90.,
+                crate::linear_color_stop(crate::red(), 0.),
+                crate::linear_color_stop(crate::red(), 1.),
+            )
+            .opacity(0.);
+            assert_eq!(painted(10., 10., 0., [1.; 4], gradient).len(), 4);
+
+            // For plain strips the whole area counts, even with a tiny hole.
+            assert_eq!(painted(31., 31., 0., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(32., 32., 0., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 0., [31.; 4], hollow).len(), 4);
 
             // Straddle the same threshold with the benchmark's rounded markers.
             assert_eq!(painted(37., 37., 3., [1.; 4], filled).len(), 1);
