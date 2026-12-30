@@ -635,12 +635,130 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+/// Many small quads, such as the markers on a map. Lengths are in device pixels, and
+/// `pitch` is the distance from one marker to the next.
+#[derive(Clone, Copy)]
+struct MarkerGrid {
+    count: usize,
+    side: usize,
+    pitch: usize,
+    radius: f32,
+    border: f32,
+}
+
+impl fmt::Display for MarkerGrid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}px-r{}-b{}-every{}px-{}",
+            self.side, self.radius, self.border, self.pitch, self.count
+        )
+    }
+}
+
+fn marker_grids() -> Vec<MarkerGrid> {
+    let mut cases = Vec::new();
+    for (side, count) in [
+        (8, 10_000),
+        (16, 2_000),
+        (24, 2_000),
+        (32, 2_000),
+        (48, 2_000),
+    ] {
+        for (radius, border) in [(0., 0.), (3., 0.), (0., 1.), (3., 1.)] {
+            cases.push(MarkerGrid {
+                count,
+                side,
+                pitch: side + 2,
+                radius,
+                border,
+            });
+        }
+    }
+    // The last size kept whole and the first one split, then markers that overlap,
+    // where a split marker's interior also hides what's under it.
+    for (side, pitch) in [(37, 39), (38, 40), (24, 12), (37, 18), (38, 19), (48, 24)] {
+        cases.push(MarkerGrid {
+            count: 2_000,
+            side,
+            pitch,
+            radius: 3.,
+            border: 1.,
+        });
+    }
+    cases
+}
+
+impl Render for MarkerGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let grid = *self;
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let scale = window.scale_factor();
+                let side = px(grid.side as f32 / scale);
+                let pitch = grid.pitch as f32 / scale;
+                for index in 0..grid.count {
+                    let x = px((index % 100) as f32 * pitch);
+                    let y = px((index / 100) as f32 * pitch);
+                    let bounds = Bounds::new(point(x, y), size(side, side));
+                    window.paint_quad(
+                        fill(bounds, gpui::red())
+                            .corner_radii(px(grid.radius / scale))
+                            .border_widths(px(grid.border / scale))
+                            .border_color(gpui::blue()),
+                    );
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = marker_grids(), input_name = "case", group = "Primitives/markers", fps = 120)]
+fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let pitch = case.pitch;
+    let width = px((100 * pitch + case.side) as f32 / scale);
+    let height = px((case.count.div_ceil(100) * pitch + case.side) as f32 / scale);
+    window.simulate_resize(size(width, height));
+    let grid = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| grid));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        // An interior and its strips share full-quad bounds. Verify coverage on both
+        // revisions without prescribing how many primitives each marker produces.
+        let scene = window.rendered_scene();
+        let mut seen = vec![false; case.count];
+        for quad in &scene.quads {
+            if quad.bounds.size.width.0 != case.side as f32
+                || quad.bounds.size.height.0 != case.side as f32
+            {
+                continue;
+            }
+            let x = quad.bounds.origin.x.0 as usize;
+            let y = quad.bounds.origin.y.0 as usize;
+            assert_eq!((x % pitch, y % pitch), (0, 0));
+            assert!(x / pitch < 100);
+            seen[(y / pitch) * 100 + x / pitch] = true;
+        }
+        assert!(seen.iter().all(|seen| *seen), "missing markers for {case}");
+        scene.report_scene_stats(format_args!("Primitives/markers/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines
+    targets = paint_rectangles, paint_markers, scene_ordering, scene_finish, text_lines
 );
 gpui::bench_main!(benches);
