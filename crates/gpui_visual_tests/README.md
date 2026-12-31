@@ -110,6 +110,8 @@ tests are slow, so only the daily Visual workflow runs them in CI:
 - A style that input triggers, such as `hover` or `group_drag_over`, looks the same as its
   refinements applied directly to the element, and changes nothing before and after. The
   elements for this are in `src/scenes/style_cases.rs`, not in the catalog.
+- Small quads, which GPUI paints whole instead of splitting off their interior, keep the width of
+  asymmetric borders, their rounded corners, and whatever is under a transparent interior.
 
 On a failure, the images and a difference image are written under `target/tmp/visual_invariants`.
 

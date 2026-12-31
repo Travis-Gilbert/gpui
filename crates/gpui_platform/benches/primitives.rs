@@ -15,9 +15,9 @@ use std::{fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintedPath, Path,
-    PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
-    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    BoxShadow, ContentMask, Context, Corners, DevicePixels, Edges, Hsla, IntoElement, PaintedPath,
+    ParentElement as _, Path, PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign,
+    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, div, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -782,12 +782,103 @@ fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+/// Small elements with a background, a border and a glyph, such as keycaps. Unlike a
+/// marker, an element paints its border over its content, as a separate hollow quad.
+/// `side` is in device pixels.
+#[derive(Clone, Copy)]
+struct BorderedElements {
+    count: usize,
+    side: usize,
+}
+
+impl BorderedElements {
+    const COLUMNS: usize = 40;
+
+    fn pitch(self) -> usize {
+        self.side + 8
+    }
+}
+
+impl fmt::Display for BorderedElements {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}px-{}", self.side, self.count)
+    }
+}
+
+impl Render for BorderedElements {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let elements = *self;
+        let scale = window.scale_factor();
+        let device = move |length: usize| px(length as f32 / scale);
+        div()
+            .size_full()
+            .children((0..elements.count).map(move |index| {
+                div()
+                    .absolute()
+                    .left(device(index % Self::COLUMNS * elements.pitch()))
+                    .top(device(index / Self::COLUMNS * elements.pitch()))
+                    .size(device(elements.side))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(device(4))
+                    .border(device(1))
+                    .border_color(gpui::blue())
+                    .bg(gpui::green())
+                    .text_size(device(12))
+                    .line_height(device(14))
+                    .child("K")
+            }))
+    }
+}
+
+// The smaller elements keep their quads whole and the larger ones split them.
+#[gpui::bench(
+    inputs = [24, 48].map(|side| BorderedElements { count: 1_000, side }),
+    input_name = "case",
+    group = "Primitives/bordered-elements",
+    fps = 120
+)]
+fn paint_bordered_elements(case: &BorderedElements, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let extent = |count: usize| px((count * case.pitch()) as f32 / scale);
+    window.simulate_resize(size(
+        extent(BorderedElements::COLUMNS),
+        extent(case.count.div_ceil(BorderedElements::COLUMNS)),
+    ));
+    let elements = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| elements));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        let scene = window.rendered_scene();
+        let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
+        assert_eq!(glyphs, case.count, "{case} glyphs");
+        // Each border is one hollow quad or four strips of it.
+        let borders = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.border_widths != Edges::default())
+            .count();
+        assert!(
+            borders == case.count || borders == 4 * case.count,
+            "{case}: {borders} border quads"
+        );
+        scene.report_scene_stats(format_args!("Primitives/bordered-elements/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, paint_markers, scene_ordering, scene_finish, text_lines
+    targets = paint_rectangles, paint_markers, paint_bordered_elements, scene_ordering, scene_finish, text_lines
 );
 gpui::bench_main!(benches);
