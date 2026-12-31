@@ -842,6 +842,47 @@ fn test_parking_panics() {
 }
 
 #[test]
+fn parking_panic_lists_the_pending_tasks() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver().clone();
+    let (_sender, receiver) = oneshot::channel::<()>();
+    let foreground = driver.foreground();
+    let foreground_line = line!() + 1;
+    let _foreground_task = foreground.spawn(async move {
+        receiver.await.ok();
+    });
+    let background_line = line!() + 1;
+    let _background_task = driver.background().spawn(future::pending::<()>());
+    driver.background().spawn(async {}).detach();
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        driver.block_on(future::pending::<()>());
+    }))
+    .unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    let file = file!();
+    let (header, rest) = message.split_once('\n').unwrap();
+    assert_eq!(header, "Parking forbidden. Pending tasks:");
+    // What follows the tasks depends on whether backtraces are available.
+    let tasks: Vec<_> = rest.lines().filter(|line| line.starts_with("  ")).collect();
+    let [foreground_task, background_task] = tasks.as_slice() else {
+        panic!("unexpected message: {message}");
+    };
+    assert!(
+        foreground_task.starts_with(&format!("  {:?}: task ", foreground.session_id()))
+            && foreground_task.contains(&format!(
+                " (idle, polls: 1) spawned at {file}:{foreground_line}:"
+            )),
+        "{foreground_task}"
+    );
+    assert!(
+        background_task.starts_with("  background: task ")
+            && background_task.contains(&format!(" spawned at {file}:{background_line}:")),
+        "{background_task}"
+    );
+}
+
+#[test]
 fn test_block_with_parking() {
     let config = TestSchedulerConfig {
         allow_parking: true,
@@ -2438,6 +2479,33 @@ fn test_sessions_do_not_form_rc_cycle_with_driver() {
             .block_with_timeout(Duration::from_millis(5), future::pending::<()>())
             .is_err()
     );
+}
+
+#[test]
+fn shared_test_sessions_run_until_their_holder_closes_them() {
+    let runtime = TestRuntime::new(TestSchedulerConfig::default());
+    let driver = runtime.driver();
+    let session = driver.foreground_session();
+    driver.run();
+    // Creating a session discards the finished ones. An idle one isn't finished
+    // while its holder can still create executors for it.
+    let sibling = driver.foreground();
+    let ran = session.executor().spawn(async {});
+    driver.run();
+    assert_eq!(ran.now_or_never(), Some(()));
+
+    let parked = session.executor().spawn(future::pending::<()>()).fallible();
+    let (wake, woken) = oneshot::channel::<()>();
+    let sibling_task = sibling.spawn(woken);
+    driver.run();
+    session.close();
+    assert_eq!(parked.now_or_never(), Some(None));
+    wake.send(()).unwrap();
+    driver.run();
+    assert_eq!(sibling_task.now_or_never(), Some(Ok(())));
+
+    let _next = driver.foreground();
+    assert_eq!(driver.live_session_count(), 2, "the closed session is gone");
 }
 
 #[test]

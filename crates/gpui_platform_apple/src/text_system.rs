@@ -57,8 +57,10 @@ use {
     std::sync::OnceLock,
 };
 
+use crate::font_file::map_system_font;
 use crate::open_type::{
-    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, serialize_face,
+    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, has_readable_glyphs,
+    serialize_face,
 };
 
 #[allow(non_upper_case_globals)]
@@ -153,6 +155,7 @@ struct AppleTextSystemState {
     added_faces: Vec<AddedFace>,
     system_source: SystemSource,
     fonts: Vec<LoadedFont>,
+    mapped_faces: FxHashMap<FontId, FontData>,
     serialized_faces: FontDataCache<FontId>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
@@ -180,6 +183,7 @@ impl AppleTextSystem {
                 added_faces: Vec::new(),
                 system_source: SystemSource::new(),
                 fonts: Vec::new(),
+                mapped_faces: FxHashMap::default(),
                 serialized_faces: FontDataCache::default(),
                 font_selections: FxHashMap::default(),
                 font_ids_by_postscript_name: FxHashMap::default(),
@@ -296,11 +300,21 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
         let state = self.state.read();
+        if let Some(data) = state.mapped_faces.get(&font_id) {
+            return Some(data.clone());
+        }
         if let Some(data) = state.serialized_faces.get(&font_id) {
             return Some(FontData { data, index: 0 });
         }
         let font = state.fonts.get(font_id.0)?.font.native_font();
         drop(state);
+        if !has_readable_glyphs(&font) {
+            return None;
+        }
+        if let Some(data) = map_system_font(&font) {
+            let mut state = self.state.write();
+            return Some(state.mapped_faces.entry(font_id).or_insert(data).clone());
+        }
         let bytes = serialize_face(&font)?;
         let data = self.state.write().serialized_faces.insert(font_id, bytes);
         Some(FontData { data, index: 0 })
@@ -316,6 +330,9 @@ impl PlatformTextSystem for AppleTextSystem {
         let font = lock.fonts.get(font_id.0)?.font.native_font();
         let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
         let (fallback, fallback_name) = find_fallback(&font, character, |candidate| {
+            if !has_readable_glyphs(candidate) {
+                return None;
+            }
             let candidate = candidate.get_string_by_name_key(CTFontNameSpecifier::PostScript)?;
             if name.as_deref() == Some(&candidate)
                 || candidate == LAST_RESORT_POSTSCRIPT_NAME
@@ -370,9 +387,15 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.state
-            .write()
-            .layout_line(text, font_size, font_runs, &self.sized_fonts)
+        let mut state = self.state.write();
+        let (layout, missing_text_indices) =
+            state.layout_line(text, font_size, font_runs, &self.sized_fonts);
+        let report = state.missing_glyph_report(text, font_runs, missing_text_indices);
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
+        }
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -766,13 +789,30 @@ impl SizedFonts {
 }
 
 impl AppleTextSystemState {
+    /// The graphemes at `missing_text_indices`, and the sink to report them to after unlocking this
+    /// state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        missing_text_indices: Vec<usize>,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
+                self.fallback_font_class(font_id)
+            });
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
+    }
+
+    /// Shapes `text`, and returns the text indices of glyphs that no font covers with the layout.
     fn layout_line(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
-    ) -> LineLayout {
+    ) -> (LineLayout, Vec<usize>) {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
@@ -950,24 +990,16 @@ impl AppleTextSystemState {
         if runs.last().is_some_and(|run| run.glyphs.is_empty()) {
             runs.pop();
         }
-        if let Some(sink) = &self.missing_glyph_sink {
-            let missing_glyphs =
-                MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
-                    self.fallback_font_class(font_id)
-                });
-            if !missing_glyphs.is_empty() {
-                sink.report(missing_glyphs);
-            }
-        }
         let typographic_bounds = line.get_typographic_bounds();
-        LineLayout {
+        let layout = LineLayout {
             runs,
             font_size,
             width: typographic_bounds.width.into(),
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
-        }
+        };
+        (layout, missing_text_indices)
     }
 }
 
@@ -1194,6 +1226,27 @@ mod tests {
         font.weight = FontWeight::BOLD;
         let id = fonts.font_id(&font).unwrap();
         let data = fonts.font_data(id).unwrap();
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
+        let bytes = data.data.as_ref().as_ref().to_vec();
+        let (reopened, _) = super::fonts_in_data(bytes.into())
+            .unwrap()
+            .swap_remove(data.index as usize);
+        assert_eq!(
+            reopened.load().unwrap().postscript_name(),
+            Some("Helvetica-Bold".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_font_data_reopens_an_added_face() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+            ))])
+            .unwrap();
+        let id = fonts.font_id(&font("GpuiTestFallback")).unwrap();
+        let data = fonts.font_data(id).unwrap();
         assert_eq!(data.index, 0);
         assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
         let reopened = core_text::font::new_from_buffer(data.data.as_ref().as_ref()).unwrap();
@@ -1202,6 +1255,16 @@ mod tests {
             reopened.get_string_by_name_key(CTFontNameSpecifier::PostScript),
             native.get_string_by_name_key(CTFontNameSpecifier::PostScript),
         );
+    }
+
+    /// Apple Color Emoji is larger than the whole budget for copied fonts.
+    #[test]
+    fn test_font_data_shares_large_system_fonts() {
+        let fonts = AppleTextSystem::new();
+        let base = fonts.font_id(&font("Helvetica")).unwrap();
+        let id = fonts.fallback_font(base, '😀', &[base]).unwrap();
+        let data = fonts.font_data(id).unwrap();
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
     }
 
     #[test]
@@ -1229,6 +1292,41 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    /// Core Text prefers PingFang for Chinese text. Recent versions of it only have
+    /// outlines in Apple's `hvgl` table, which the SVG renderer can't read.
+    #[test]
+    fn test_svg_text_skips_faces_without_readable_glyphs() {
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(AppleTextSystem::new())));
+        let renderer = gpui::SvgRenderer::new(Arc::new(()), system);
+        for family in [
+            "Helvetica",
+            "sans-serif",
+            "PingFang SC",
+            "PingFang SC, Helvetica",
+            "Helvetica, PingFang SC",
+        ] {
+            let render = |text: &str| {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text x="5" y="30" font-size="20" font-family="{family}">{text}</text></svg>"#
+                );
+                let image = renderer.render_single_frame(svg.as_bytes(), 1.).unwrap();
+                let pixels = image.as_bytes(0).unwrap().to_vec();
+                assert!(
+                    pixels.chunks_exact(4).any(|pixel| pixel[3] > 0),
+                    "{text:?} in {family:?} is invisible"
+                );
+                pixels
+            };
+            // Missing glyphs would draw the same box for both characters.
+            for (first, second) in [("学", "生"), ("AI 学", "AI 生"), ("A", "I")] {
+                assert!(
+                    render(first) != render(second),
+                    "{first:?} and {second:?} look the same in {family:?}"
+                );
+            }
+        }
     }
 
     #[test]
